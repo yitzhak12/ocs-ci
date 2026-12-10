@@ -8,14 +8,15 @@ passthrough. ``get_missing_rbd_image_features`` and ``repair_rbd_image`` are the
 only functions to change when the dedicated command lands.
 """
 
-import inspect
 import logging
 import re
-import shlex
 
 from ocs_ci.framework import config
+from ocs_ci.helpers import helpers
+from ocs_ci.helpers.pod_helpers import exec_python_script_on_pod
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.resources.pod import (
+    delete_pods,
     get_ceph_tools_pod,
     get_pod_logs,
     get_rbdfsplugin_provisioner_pods,
@@ -23,9 +24,6 @@ from ocs_ci.ocs.resources.pod import (
 from ocs_ci.utility.utils import TimeoutSampler
 
 log = logging.getLogger(__name__)
-
-REQUIRED_RBD_IMAGE_FEATURES = ("exclusive-lock", "object-map", "fast-diff")
-BASIC_RBD_IMAGE_FEATURES = "layering,deep-flatten"
 
 
 def _image_spec(pool, image, snapshot=None):
@@ -148,6 +146,27 @@ def wait_for_no_rbd_image_watchers(pool, images, timeout=180):
         ).wait_for_func_value([])
 
 
+def delete_pods_and_wait_for_no_rbd_watchers(pool, pods, pvcs):
+    """
+    Delete the pods and wait until the volumes are detached and the RBD images
+    have no watchers.
+
+    Args:
+        pool (str): RBD pool name
+        pods (list): Pods to delete
+        pvcs (list): PVCs mounted by the pods
+
+    Raises:
+        AssertionError: If the volumes are not detached
+    """
+    delete_pods(pods)
+    log.info("VolumeAttachments of the stopped workloads are gone")
+    assert helpers.wait_for_volume_detachment(
+        pvcs
+    ), "Volumes were not detached after the pods were deleted"
+    wait_for_no_rbd_image_watchers(pool, [pvc.get_rbd_image_name for pvc in pvcs])
+
+
 def check_rbd_object_map(pool, image, snapshot=None):
     """
     Run ``rbd object-map check``. The command fails if the map is invalid.
@@ -164,57 +183,6 @@ def check_rbd_object_map(pool, image, snapshot=None):
     )
 
 
-def _run_function_in_tools_pod(function, *args):
-    """
-    Run a self-contained function in the Ceph tools pod with ``python3 -c``.
-
-    Args:
-        function (function): A function that imports what it needs and returns
-            a JSON serializable value
-        *args: JSON serializable arguments of the function
-
-    Returns:
-        object: The value returned by the function
-    """
-    script = (
-        "import json\n"
-        f"{inspect.getsource(function)}\n"
-        f"print(json.dumps({function.__name__}"
-        f"({', '.join(repr(arg) for arg in args)})))"
-    )
-    return get_ceph_tools_pod().exec_ceph_cmd(
-        f"python3 -c {shlex.quote(script)}", format=None
-    )
-
-
-def _timed_rbd_diff(image_spec):
-    """
-    Run ``rbd diff --whole-object`` and measure it.
-
-    This function is not executed by the test. Its source is sent to the Ceph
-    tools pod, so it must stay self-contained.
-
-    Args:
-        image_spec (str): The ``pool/image`` spec
-
-    Returns:
-        dict: The ``elapsed`` seconds and the diff ``extents``
-    """
-    import json
-    import subprocess
-    import time
-
-    start = time.monotonic()
-    output = subprocess.run(
-        ["rbd", "diff", "--whole-object", "--format", "json", image_spec],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    elapsed = time.monotonic() - start
-    return {"elapsed": elapsed, "extents": json.loads(output or "[]")}
-
-
 def time_rbd_diff(pool, image):
     """
     Run ``rbd diff --whole-object`` and measure how long it takes. The command
@@ -228,7 +196,9 @@ def time_rbd_diff(pool, image):
     Returns:
         tuple: The elapsed seconds and the list of diff extents
     """
-    result = _run_function_in_tools_pod(_timed_rbd_diff, _image_spec(pool, image))
+    result = exec_python_script_on_pod(
+        get_ceph_tools_pod(), constants.RBD_TIMED_DIFF_SCRIPT, _image_spec(pool, image)
+    )
     log.info(
         f"rbd diff --whole-object of {image} took {result['elapsed']:.3f}s "
         f"and returned {len(result['extents'])} extents"
@@ -252,62 +222,10 @@ def get_missing_rbd_image_features(pool, image):
     """
     features = get_rbd_image_info(pool, image)["features"]
     return [
-        feature for feature in REQUIRED_RBD_IMAGE_FEATURES if feature not in features
+        feature
+        for feature in constants.REQUIRED_RBD_IMAGE_FEATURES
+        if feature not in features
     ]
-
-
-def _rebuild_object_maps_by_snapshot_id(pool, image, snapshot_ids):
-    """
-    Rebuild the object maps of snapshots by their IDs using librbd and report
-    the required features that each snapshot is missing.
-
-    This function is not executed by the test. Its source is sent to the Ceph
-    tools pod, where the ``rados`` and ``rbd`` python modules are installed, so
-    it must stay self-contained.
-
-    Args:
-        pool (str): RBD pool name
-        image (str): RBD image name
-        snapshot_ids (list): IDs of the snapshots to rebuild
-
-    Returns:
-        list: One dict per snapshot with its ``snapshot_id``, ``flags`` and
-            ``missing_features``
-    """
-    import rados
-    import rbd
-
-    required_features = {
-        "exclusive-lock": rbd.RBD_FEATURE_EXCLUSIVE_LOCK,
-        "object-map": rbd.RBD_FEATURE_OBJECT_MAP,
-        "fast-diff": rbd.RBD_FEATURE_FAST_DIFF,
-    }
-    results = []
-    cluster = rados.Rados(conffile="/etc/ceph/ceph.conf")
-    cluster.connect()
-    try:
-        ioctx = cluster.open_ioctx(pool)
-        with rbd.Image(ioctx, image) as rbd_image:
-            for snapshot_id in snapshot_ids:
-                rbd_image.set_snap_by_id(snapshot_id)
-                rbd_image.rebuild_object_map()
-                features = rbd_image.features()
-                results.append(
-                    {
-                        "snapshot_id": snapshot_id,
-                        "flags": rbd_image.flags(),
-                        "missing_features": [
-                            name
-                            for name, bit in required_features.items()
-                            if not features & bit
-                        ],
-                    }
-                )
-                rbd_image.set_snap(None)
-        ioctx.close()
-    finally:
-        cluster.shutdown()
-    return results
 
 
 def rebuild_trash_snapshots_object_maps(pool, image, snapshot_ids):
@@ -324,8 +242,13 @@ def rebuild_trash_snapshots_object_maps(pool, image, snapshot_ids):
     Raises:
         AssertionError: If a snapshot is missing a feature or has flags set
     """
-    results = _run_function_in_tools_pod(
-        _rebuild_object_maps_by_snapshot_id, pool, image, list(snapshot_ids)
+    results = exec_python_script_on_pod(
+        get_ceph_tools_pod(),
+        constants.RBD_REBUILD_SNAPSHOT_OBJECT_MAPS_SCRIPT,
+        pool,
+        image,
+        list(snapshot_ids),
+        list(constants.REQUIRED_RBD_IMAGE_FEATURES),
     )
     assert [result["snapshot_id"] for result in results] == list(
         snapshot_ids
@@ -353,7 +276,7 @@ def repair_rbd_image(odf_cli_runner, pool, image):
     """
     odf_cli_runner.run_command(
         f"rbd feature enable {_image_spec(pool, image)} "
-        f"{' '.join(REQUIRED_RBD_IMAGE_FEATURES)}"
+        f"{' '.join(constants.REQUIRED_RBD_IMAGE_FEATURES)}"
     )
     odf_cli_runner.run_command(f"rbd object-map rebuild {_image_spec(pool, image)}")
     trash_snapshot_ids = []
@@ -380,7 +303,7 @@ def verify_rbd_image_repaired(pool, image):
     Raises:
         AssertionError: If a required feature is missing or a flag is set
     """
-    log.assertion(f"Image {image} has all the required features and no flags")
+    log.info(f"Image {image} has all the required features and no flags")
     missing = get_missing_rbd_image_features(pool, image)
     assert not missing, f"Image {image} is missing the features {missing}"
     flags = get_rbd_image_info(pool, image)["flags"]
@@ -432,7 +355,7 @@ def verify_automatic_parent_repair(pool, child_image, controller_logs):
         if snapshot["name"] == parent_snapshot
     )
     parent_spec = re.escape(_image_spec(pool, parent_image))
-    log.assertion(f"The automatic repair of {parent_image} is logged")
+    log.info(f"The automatic repair of {parent_image} is logged")
     assert re.search(
         rf"enabled missing fast-diff features on image {parent_spec}\b",
         controller_logs,
